@@ -157,49 +157,136 @@
     ({ words: viewWords, import: viewImport, setup: viewSetup }[hash] || viewHome)();
   }
 
+  /* ---------- 路線背景照片（存在 IndexedDB；上傳時重新壓縮成 JPEG，會去掉拍攝位置等 EXIF 資訊） ---------- */
+  const covers = (() => {
+    let dbp = null; const urls = new Map();
+    const db = () => dbp || (dbp = new Promise((res, rej) => {
+      try {
+        const q = indexedDB.open('walk-db', 1);
+        q.onupgradeneeded = () => q.result.createObjectStore('covers');
+        q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+      } catch (e) { rej(e); }
+    }));
+    const tx = async (mode, fn) => { const d = await db(); return new Promise((res, rej) => { const t = d.transaction('covers', mode); const r = fn(t.objectStore('covers')); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); };
+    async function encode(blob) {
+      const bmp = await createImageBitmap(blob);
+      const sc = Math.min(1, 1600 / bmp.width, 1200 / bmp.height);
+      const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
+      return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('壓縮失敗'))), 'image/jpeg', 0.85));
+    }
+    return {
+      async get(id) {
+        if (urls.has(id)) return urls.get(id);
+        try { const b = await tx('readonly', (s) => s.get(id)); const u = b instanceof Blob ? URL.createObjectURL(b) : null; urls.set(id, u); return u; } catch { return null; }
+      },
+      async set(id, file) {
+        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) throw new Error('只能用 JPG、PNG、WebP 或 GIF 圖片。iPhone 的 HEIC 照片請先在相簿「分享 › 儲存為 JPEG」或截圖後再選。');
+        if (file.size > 25e6) throw new Error('照片太大（超過 25 MB），請選小一點的照片。');
+        let blob; try { blob = await encode(file); } catch { throw new Error('讀不出這張圖片，請換一張試試。'); }
+        await tx('readwrite', (s) => s.put(blob, id));
+        if (urls.get(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id);
+      },
+      async del(id) { try { await tx('readwrite', (s) => s.delete(id)); } catch { /* 忽略 */ } if (urls.get(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); },
+      async all() { // 備份用：{ id: dataURL }
+        const out = {};
+        try {
+          const keys = await tx('readonly', (s) => s.getAllKeys());
+          for (const k of keys || []) {
+            const b = await tx('readonly', (s) => s.get(k));
+            if (b instanceof Blob) out[k] = await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
+          }
+        } catch { /* 沒有照片 */ }
+        return out;
+      },
+      async fromDataUrl(id, dataUrl) { // 還原備份：只接受 base64 圖片，並重新壓縮
+        const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl || '');
+        if (!m || m[2].length > 8e6) return false;
+        const bin = atob(m[2]), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        try { await this.set(id, new File([u8], 'cover', { type: 'image/' + m[1] })); return true; } catch { return false; }
+      },
+      wipe() { try { indexedDB.deleteDatabase('walk-db'); } catch { /* 忽略 */ } }
+    };
+  })();
+  // 把背景圖放進元素：先放插畫，有照片再換上
+  function paintCover(el, r) {
+    el.style.backgroundImage = 'url("' + Scenes.url(r.theme, r.id) + '")';
+    covers.get(r.id).then((u) => { if (u && /^blob:/.test(u)) el.style.backgroundImage = 'url("' + u + '")'; });
+  }
+  function pickCover(r) {
+    const input = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', class: 'visually-hidden' });
+    input.addEventListener('change', async () => {
+      const file = input.files[0]; input.remove(); if (!file) return;
+      try { await covers.set(r.id, file); toast('已換上新照片。'); render(); } catch (e) { toast(e.message, 8000); }
+    });
+    document.body.append(input); input.click();
+  }
+
   /* ---------- 首頁 ---------- */
+  const doneCount = (r) => ((progress[r.id] || {}).visited || []).filter((id) => r.spots.some((s) => s.id === id)).length;
   function viewHome() {
     const routes = allRoutes();
-    const visitedTotal = routes.reduce((n, r) => n + ((progress[r.id] || {}).visited || []).filter((id) => r.spots.some((s) => s.id === id)).length, 0);
+    const visitedTotal = routes.reduce((n, r) => n + doneCount(r), 0);
     const needBackup = (words.length || visitedTotal) && Date.now() - (settings.lastBackup || 0) > 14 * 864e5;
-    const page = h('div', { class: 'wrap-page' },
-      h('section', { class: 'hero' },
-        h('div', {}, h('h1', { text: '今天想去哪裡散步？' }),
-          h('p', { text: '選一條路線，沿著地圖和街景慢慢走。抵達景點時會念出日文名字，路上看到的字可以隨手記進單字本。' })),
+    // 主視覺：最近走過、還沒走完的路線；沒有就用第一條
+    const recent = routes.filter((r) => progress[r.id] && doneCount(r) < r.spots.length).sort((a, b) => (progress[b.id].updated || 0) - (progress[a.id].updated || 0))[0];
+    const feat = recent || routes[0];
+    let hero = null;
+    if (feat) {
+      const d = doneCount(feat), t = feat.spots.find((x) => !((progress[feat.id] || {}).visited || []).includes(x.id));
+      hero = h('section', { class: 'feature t-' + feat.theme },
+        h('div', { class: 'feature-in' },
+          h('small', { text: recent ? '上次走到一半' : '今天想去哪裡散步？' }),
+          h('h1', { text: feat.name }),
+          h('p', { text: recent && t ? '下一站是「' + t.name + '」，已經走了 ' + d + ' / ' + feat.spots.length + ' 個景點。' : (feat.description || '沿著地圖和街景慢慢走，抵達景點時會念出日文名字。') }),
+          h('div', { class: 'row wrap' },
+            h('a', { class: 'btn accent big', href: '#walk-' + feat.id }, recent ? '繼續散步' : '開始散步'),
+            h('span', { class: 'chip', text: RF.THEMES[feat.theme].label + '・' + fmtKm(routeLength(feat)) }))));
+      paintCover(hero, feat);
+    }
+    const page = h('div', {},
+      hero,
+      h('div', { class: 'wrap-page' },
         h('div', { class: 'stats' },
           h('div', {}, h('b', { text: String(routes.length) }), h('small', { text: '條路線' })),
           h('div', {}, h('b', { text: String(visitedTotal) }), h('small', { text: '個景點到過' })),
-          h('div', {}, h('b', { text: String(words.length) }), h('small', { text: '個單字' })))),
-      needBackup ? h('p', { class: 'notice' }, (settings.lastBackup ? '超過兩週沒有備份了。' : '還沒有備份過。') + 'Safari 太久沒開網站可能會清掉資料，建議到 ', h('a', { href: '#setup' }, '設定'), ' 匯出一次備份。') : null,
-      builtinError ? h('p', { class: 'notice err', text: builtinError }) : null,
-      h('div', { class: 'cards' }, routes.map(routeCard),
-        h('a', { class: 'card add', href: '#import' }, h('h3', { text: '＋ 加入新路線' }), h('p', { class: 'soft', text: '上傳路線 JSON，或從 Google 我的地圖匯出的 KML 轉換。' }))));
+          h('div', {}, h('b', { text: String(words.length) }), h('small', { text: '個單字' }))),
+        needBackup ? h('p', { class: 'notice' }, (settings.lastBackup ? '超過兩週沒有備份了。' : '還沒有備份過。') + 'Safari 太久沒開網站可能會清掉資料，建議到 ', h('a', { href: '#setup' }, '設定'), ' 匯出一次備份。') : null,
+        builtinError ? h('p', { class: 'notice err', text: builtinError }) : null,
+        h('h2', { text: '所有路線' }),
+        h('div', { class: 'cards' }, routes.map(routeCard),
+          h('a', { class: 'card add', href: '#import' }, h('h3', { text: '＋ 加入新路線' }), h('p', { class: 'soft', text: '上傳路線 JSON，或從 Google 我的地圖匯出的 KML 轉換。' })))));
     view.append(page);
   }
 
   function routeCard(r) {
-    const p = progress[r.id] || {}; const done = (p.visited || []).filter((id) => r.spots.some((s) => s.id === id)).length;
-    const pct = Math.round((done / r.spots.length) * 100);
+    const done = doneCount(r), pct = Math.round((done / r.spots.length) * 100);
     const isBuiltin = builtin.includes(r);
-    return h('article', { class: 'card t-' + r.theme },
-      h('a', { class: 'art', href: '#walk-' + r.id, 'aria-label': '開始散步：' + r.name }, routeArt(r)),
+    const art = h('a', { class: 'art', href: '#walk-' + r.id, 'aria-label': '開始散步：' + r.name },
+      h('span', { class: 'chip', text: RF.THEMES[r.theme].label }), h('span', { class: 'mini' }, routeArt(r, 200, 110)));
+    paintCover(art, r);
+    return h('article', { class: 'card t-' + r.theme }, art,
       h('div', { class: 'body' },
-        h('div', { class: 'row wrap' }, h('span', { class: 'chip', text: RF.THEMES[r.theme].label }), h('small', { text: fmtKm(routeLength(r)) + '・' + r.spots.length + ' 個景點' + (isBuiltin ? '・內建' : '') })),
         h('h3', { text: r.name }),
-        r.description ? h('p', { class: 'soft', text: r.description }) : null,
+        h('small', { text: fmtKm(routeLength(r)) + '・' + r.spots.length + ' 個景點' + (isBuiltin ? '・內建' : '') }),
+        r.description ? h('p', { class: 'soft clamp', text: r.description }) : null,
         h('div', { class: 'bar', role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-label': '完成度' }, h('i', { style: 'width:' + pct + '%' })),
         h('small', { text: '完成 ' + done + ' / ' + r.spots.length + (pct === 100 ? '　全部走完了！' : '') }),
         h('div', { class: 'acts' },
           h('a', { class: 'btn accent', href: '#walk-' + r.id }, done ? '繼續散步' : '開始散步'),
-          h('button', { type: 'button', class: 'ghost', onclick: () => exportRoute(r) }, '匯出'),
-          done ? h('button', { type: 'button', class: 'ghost', onclick: async () => {
-            if (await ask('要把「' + r.name + '」的進度歸零嗎？到過的景點和停留位置都會清除，單字不受影響。', '歸零', true)) { delete progress[r.id]; saveProgress(); render(); }
-          } }, '進度歸零') : null,
-          isBuiltin ? null : h('button', { type: 'button', class: 'danger', onclick: async () => {
-            if (await ask('要刪除路線「' + r.name + '」嗎？這條路線的進度會一起刪除，單字會保留。建議先按「匯出」留一份。', '刪除', true)) {
-              imported = imported.filter((x) => x !== r); delete progress[r.id]; saveImported(); saveProgress(); render(); toast('已刪除。');
-            }
-          } }, '刪除'))));
+          h('details', { class: 'more' }, h('summary', { class: 'btn ghost' }, '更多'),
+            h('div', { class: 'menu' },
+              h('button', { type: 'button', class: 'ghost', onclick: () => pickCover(r) }, '換背景照片'),
+              h('button', { type: 'button', class: 'ghost', onclick: async () => { await covers.del(r.id); toast('已改回插畫。'); render(); } }, '改回插畫'),
+              h('button', { type: 'button', class: 'ghost', onclick: () => exportRoute(r) }, '匯出路線'),
+              done ? h('button', { type: 'button', class: 'ghost', onclick: async () => {
+                if (await ask('要把「' + r.name + '」的進度歸零嗎？到過的景點和停留位置都會清除，單字不受影響。', '歸零', true)) { delete progress[r.id]; saveProgress(); render(); }
+              } }, '進度歸零') : null,
+              isBuiltin ? null : h('button', { type: 'button', class: 'danger', onclick: async () => {
+                if (await ask('要刪除路線「' + r.name + '」嗎？這條路線的進度和背景照片會一起刪除，單字會保留。建議先「匯出路線」留一份。', '刪除', true)) {
+                  imported = imported.filter((x) => x !== r); delete progress[r.id]; saveImported(); saveProgress(); await covers.del(r.id); render(); toast('已刪除。');
+                }
+              } }, '刪除路線'))))));
   }
 
   function exportRoute(r) {
@@ -265,7 +352,7 @@
     let saveT;
     function setPos(p, opts = {}) {
       pos = p; if (!opts.keepS) s = RF.nearestOnPath(route.path, cum, pos).s;
-      P.pos = [Math.round(p[0] * 1e6) / 1e6, Math.round(p[1] * 1e6) / 1e6]; P.s = s;
+      P.pos = [Math.round(p[0] * 1e6) / 1e6, Math.round(p[1] * 1e6) / 1e6]; P.s = s; P.updated = Date.now();
       clearTimeout(saveT); saveT = setTimeout(saveProgress, 600);
       update();
     }
@@ -762,7 +849,7 @@
             h('label', { class: 'btn ghost', for: 'backup-in' }, '匯入備份'),
             h('input', { type: 'file', id: 'backup-in', accept: '.json,application/json', class: 'visually-hidden', onchange: async (e) => {
               backupErr.textContent = '';
-              try { const n = importBackup(await readFile(e.target.files[0], 10e6)); toast('已匯入：' + n.routes + ' 條路線、' + n.words + ' 個單字。'); render(); }
+              try { const n = await importBackup(await readFile(e.target.files[0], 60e6)); toast('已匯入：' + n.routes + ' 條路線、' + n.words + ' 個單字。'); render(); }
               catch (err) { backupErr.textContent = err.message; }
               e.target.value = '';
             } })),
@@ -771,21 +858,21 @@
           h('hr', { style: 'border:0;border-top:1px solid var(--line);width:100%' }),
           h('button', { type: 'button', class: 'danger', onclick: async () => {
             if (await ask('要清除這個瀏覽器裡的所有資料嗎？匯入的路線、進度、單字、金鑰和設定都會刪除，無法復原。建議先匯出備份。', '全部清除', true)) {
-              Object.values(K).forEach((k) => { try { localStorage.removeItem(k); } catch { /* 忽略 */ } });
+              Object.values(K).forEach((k) => { try { localStorage.removeItem(k); } catch { /* 忽略 */ } }); covers.wipe();
               location.hash = '#home'; location.reload();
             }
           } }, '清除所有資料')))));
   }
 
-  function exportBackup() {
+  async function exportBackup() {
     const { mapsKey, ...safeSettings } = settings; // 備份不含金鑰
-    const data = { format: 'jp-walk-backup', version: 1, exportedAt: new Date().toISOString(), routes: imported, progress, words, settings: safeSettings };
+    const data = { format: 'jp-walk-backup', version: 1, exportedAt: new Date().toISOString(), routes: imported, progress, words, settings: safeSettings, covers: await covers.all() };
     settings.lastBackup = Date.now(); saveSettings();
     const d = new Date(), stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
     exportDialog('匯出備份', 'walk-backup-' + stamp + '.json', JSON.stringify(data));
   }
 
-  function importBackup(text) {
+  async function importBackup(text) {
     let data; try { data = JSON.parse(text); } catch { throw new Error('看不懂這個備份檔（JSON 格式有錯）。請確認是從這裡匯出的備份。'); }
     if (!data || data.format !== 'jp-walk-backup') {
       if (data && (data.format === RF.FORMAT || data.spots)) throw new Error('這是路線檔，不是備份檔。請到「匯入」頁加入路線。');
@@ -801,7 +888,7 @@
     if (data.progress && typeof data.progress === 'object') for (const [id, p] of Object.entries(data.progress)) {
       if (!okId(id) || !p || typeof p !== 'object') continue;
       const pos = Array.isArray(p.pos) && p.pos.length === 2 && p.pos.every(Number.isFinite) && Math.abs(p.pos[0]) <= 90 && Math.abs(p.pos[1]) <= 180 ? p.pos : null;
-      progress[id] = { visited: (Array.isArray(p.visited) ? p.visited : []).filter(okId).slice(0, 500), s: Number.isFinite(p.s) ? p.s : 0, pos, pov: null, target: null };
+      progress[id] = { visited: (Array.isArray(p.visited) ? p.visited : []).filter(okId).slice(0, 500), s: Number.isFinite(p.s) ? p.s : 0, pos, pov: null, target: null, updated: Number.isFinite(p.updated) ? p.updated : 0 };
     }
     for (const w of (Array.isArray(data.words) ? data.words : []).slice(0, 20000)) {
       if (!w || typeof w !== 'object') continue;
@@ -818,6 +905,8 @@
       if (p && typeof p.id === 'string' && /^[A-Za-z0-9]{22}$/.test(p.id) && !settings.playlists.some((x) => x.id === p.id)) settings.playlists.push({ id: p.id, name: RF.cleanText(p.name, 40) || '播放清單' });
     }
     saveImported(); saveProgress(); saveWords(); saveSettings();
+    const known = new Set(allRoutes().map((r) => r.id));
+    if (data.covers && typeof data.covers === 'object') for (const [id, u] of Object.entries(data.covers).slice(0, 200)) if (okId(id) && known.has(id)) await covers.fromDataUrl(id, u);
     return { routes: nR, words: nW };
   }
 
