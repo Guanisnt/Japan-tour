@@ -196,3 +196,8 @@ dialog textarea{margin:8px 0}
 .more summary::-webkit-details-marker{display:none}
 .more .menu{position:absolute;left:0;bottom:calc(100% + 6px);z-index:4;display:grid;gap:4px;min-width:170px;padding:8px;background:var(--paper);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.18)}
 .more .menu button{justify-content:flex-start}
+.imgdlg{width:min(520px,92vw)}
+.paste-zone{min-height:120px;align-content:center;cursor:text;caret-color:transparent;outline-offset:2px}
+.paste-zone:focus{border-color:var(--shu)}
+.paste-zone img{display:none}
+.paste-preview{display:block;width:100%;max-height:260px;object-fit:contain;border-radius:10px;margin-top:10px;background:var(--line)}

@@ -213,13 +213,44 @@
     el.style.backgroundImage = 'url("' + Scenes.url(r.theme, r.id) + '")';
     covers.get(r.id).then((u) => { if (u && /^blob:/.test(u)) el.style.backgroundImage = 'url("' + u + '")'; });
   }
-  function pickCover(r) {
-    const input = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', class: 'visually-hidden' });
-    input.addEventListener('change', async () => {
-      const file = input.files[0]; input.remove(); if (!file) return;
-      try { await covers.set(r.id, file); toast('已換上新照片。'); render(); } catch (e) { toast(e.message, 8000); }
+  /* 共用的圖片選擇視窗：Ctrl+V／⌘V 貼上剪貼簿圖片、拖曳、或選擇檔案。之後其他上傳圖片的功能也用這個。 */
+  function imageDialog(title, onFile) {
+    const err = h('p', { class: 'err', role: 'alert' });
+    const preview = h('img', { class: 'paste-preview', alt: '預覽', hidden: true });
+    let chosen = null, purl = null;
+    const okBtn = h('button', { type: 'button', class: 'primary', disabled: true }, '使用這張');
+    const take = (file) => {
+      err.textContent = '';
+      if (!file || !/^image\//.test(file.type)) { err.textContent = '剪貼簿或檔案裡沒有圖片。請先複製一張圖片（例如截圖或在圖片上按右鍵「複製圖片」），再貼上。'; return; }
+      chosen = file; if (purl) URL.revokeObjectURL(purl); purl = URL.createObjectURL(file);
+      preview.src = purl; preview.hidden = false; okBtn.disabled = false;
+    };
+    const fromItems = (items) => { for (const it of items || []) if (it.kind === 'file' && /^image\//.test(it.type)) return it.getAsFile(); return null; };
+    const input = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', class: 'visually-hidden', id: 'img-pick-in', onchange: (e) => take(e.target.files[0]) });
+    // 手機沒有 Ctrl+V：長按這個框選「貼上」也可以（只接收圖片，不會插入任何文字或 HTML）
+    const zone = h('div', { class: 'drop paste-zone', contenteditable: 'true', role: 'textbox', 'aria-label': '在這裡貼上圖片', spellcheck: 'false' },
+      h('b', { contenteditable: 'false', text: '按 Ctrl+V（Mac 是 ⌘V）貼上圖片' }),
+      h('span', { contenteditable: 'false', class: 'soft', text: '也可以把圖片拖進來；手機請長按這裡選「貼上」' }));
+    zone.addEventListener('beforeinput', (e) => { if (e.inputType !== 'insertFromPaste') e.preventDefault(); });
+    zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); take(e.dataTransfer.files[0]); });
+    zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    const onPaste = (e) => { e.preventDefault(); take(fromItems(e.clipboardData && e.clipboardData.items)); };
+    const d = h('dialog', { class: 'imgdlg' },
+      h('h3', { text: title }), zone, preview, err,
+      h('div', { class: 'row end wrap' },
+        h('label', { class: 'btn ghost', for: 'img-pick-in' }, '選擇檔案'), input,
+        h('button', { type: 'button', class: 'ghost', onclick: () => d.close() }, '取消'), okBtn));
+    okBtn.addEventListener('click', async () => {
+      okBtn.disabled = true; okBtn.textContent = '處理中…';
+      try { await onFile(chosen); d.close(); } catch (e) { err.textContent = e.message; okBtn.disabled = false; okBtn.textContent = '使用這張'; }
     });
-    document.body.append(input); input.click();
+    d.addEventListener('paste', onPaste);
+    d.addEventListener('close', () => { if (purl) URL.revokeObjectURL(purl); d.remove(); });
+    document.body.append(d); d.showModal(); zone.focus();
+  }
+  function pickCover(r) {
+    imageDialog('換「' + r.name + '」的背景照片', async (file) => { await covers.set(r.id, file); toast('已換上新照片。'); render(); });
   }
 
   /* ---------- 首頁 ---------- */
@@ -276,7 +307,7 @@
           h('a', { class: 'btn accent', href: '#walk-' + r.id }, done ? '繼續散步' : '開始散步'),
           h('details', { class: 'more' }, h('summary', { class: 'btn ghost' }, '更多'),
             h('div', { class: 'menu' },
-              h('button', { type: 'button', class: 'ghost', onclick: () => pickCover(r) }, '換背景照片'),
+              h('button', { type: 'button', class: 'ghost', onclick: (e) => { e.target.closest('details').open = false; pickCover(r); } }, '換背景照片'),
               h('button', { type: 'button', class: 'ghost', onclick: async () => { await covers.del(r.id); toast('已改回插畫。'); render(); } }, '改回插畫'),
               h('button', { type: 'button', class: 'ghost', onclick: () => exportRoute(r) }, '匯出路線'),
               done ? h('button', { type: 'button', class: 'ghost', onclick: async () => {
