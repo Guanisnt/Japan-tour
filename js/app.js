@@ -448,8 +448,11 @@
           } catch { map.panTo(ll([spot.lat, spot.lng])); toast('「' + spot.name + '」附近 150 公尺內沒有街景，先把地圖移過去。'); }
         }
       };
-      pano.addListener('position_changed', () => { const p = pano.getPosition(); if (p) { setPos([p.lat(), p.lng()]); map.panTo(p); } });
-      let povT; pano.addListener('pov_changed', () => { clearTimeout(povT); povT = setTimeout(() => { const v = pano.getPov(); P.pov = { heading: Math.round(v.heading), pitch: Math.round(v.pitch) }; saveProgress(); }, 800); });
+      // 「我在這裡」：地圖上跟著街景移動、轉向的箭頭
+      const walkerIcon = (heading) => ({ path: gm.SymbolPath.FORWARD_CLOSED_ARROW, scale: 6, rotation: heading || 0, fillColor: '#c8402a', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 });
+      const walker = new gm.Marker({ map, position: ll(pos), icon: walkerIcon(P.pov && P.pov.heading), zIndex: 1000, clickable: false, title: '目前位置' });
+      pano.addListener('position_changed', () => { const p = pano.getPosition(); if (p) { walker.setPosition(p); setPos([p.lat(), p.lng()]); map.panTo(p); } });
+      let povT; pano.addListener('pov_changed', () => { walker.setIcon(walkerIcon(pano.getPov().heading)); clearTimeout(povT); povT = setTimeout(() => { const v = pano.getPov(); P.pov = { heading: Math.round(v.heading), pitch: Math.round(v.pitch) }; saveProgress(); }, 800); });
       sv.getPanorama({ location: ll(pos), radius: 120, source: gm.StreetViewSource.OUTDOOR }).then(({ data }) => pano.setPano(data.location.pano)).catch(() => toast('目前位置附近沒有街景。打開「景點列表」按「前往」跳到景點。'));
       update();
     }
