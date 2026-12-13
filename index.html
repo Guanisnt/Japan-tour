@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://maps.googleapis.com https://maps.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.ggpht.com; connect-src 'self' https://*.googleapis.com https://*.google.com https://*.gstatic.com; frame-src https://open.spotify.com; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>街景散步</title>
+<meta name="claude:search" content="個人用的日本街景散步網站：從首頁選一條路線，在示意地圖或 Google 街景上沿著路線慢慢走，抵達景點時會念出日文名稱。可以邊逛邊記日文單字、用記憶曲線複習，也能匯入自己做的路線（JSON 或 Google 我的地圖 KML）。和紙白底、墨色與朱紅、明朝體標題的旅行手帳風格。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@600;800&display=swap">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#home">街景散步</a>
+  <nav class="tabs" aria-label="主選單">
+    <a href="#home" data-tab="home">路線</a>
+    <a href="#words" data-tab="words">單字本</a>
+    <a href="#import" data-tab="import">匯入</a>
+    <a href="#setup" data-tab="setup">設定</a>
+  </nav>
+</header>
+
+<main id="view" tabindex="-1"><p class="loading">載入中…</p></main>
+
+<section id="wordpanel" class="wordpanel" hidden aria-labelledby="wp-title">
+  <div class="wp-head" id="wp-drag">
+    <h2 id="wp-title">記單字</h2>
+    <button type="button" class="ghost" id="wp-close" aria-label="關閉">關閉</button>
+  </div>
+  <form id="wp-form" autocomplete="off">
+    <label>讀音 <small>打英文拼音會自動變成假名</small>
+      <span class="row">
+        <input id="wp-kana" lang="ja" required maxlength="80" placeholder="例如 sakura">
+        <button type="button" class="ghost" id="wp-mode" aria-pressed="false">平假名</button>
+      </span>
+    </label>
+    <label>漢字 <small>選填</small><input id="wp-kanji" lang="ja" maxlength="80"></label>
+    <label>中文意思 <small>有填才會出現在複習</small><input id="wp-meaning" maxlength="120"></label>
+    <label>備註<input id="wp-note" maxlength="200"></label>
+    <div class="row wrap">
+      <button type="button" class="ghost" id="wp-say">發音</button>
+      <a class="btn ghost" id="wp-translate" href="https://translate.google.com/?sl=ja&amp;tl=zh-TW&amp;op=translate" target="_blank" rel="noopener noreferrer">Google 翻譯</a>
+      <button type="submit" class="primary">存進單字本</button>
+    </div>
+  </form>
+</section>
+
+<dialog id="dlg">
+  <div class="dlg-body">
+    <p id="dlg-msg"></p>
+    <textarea id="dlg-text" readonly hidden rows="8"></textarea>
+    <div class="row end">
+      <button type="button" class="ghost" id="dlg-cancel">取消</button>
+      <button type="button" class="primary" id="dlg-ok">確定</button>
+    </div>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="vendor/wanakana.min.js" defer></script>
+<script src="js/route.js" defer></script>
+<script src="js/app.js" defer></script>
+</body>
+</html>
