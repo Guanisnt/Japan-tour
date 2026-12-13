@@ -89,7 +89,7 @@
   const fmtDate = (t) => { const d = new Date(t); return (d.getMonth() + 1) + '/' + d.getDate(); };
 
   /* ---------- 儲存 ---------- */
-  const K = { routes: 'walk.routes.v1', progress: 'walk.progress.v1', settings: 'walk.settings.v1', words: 'walk.words.v1' };
+  const K = { routes: 'walk.routes.v1', progress: 'walk.progress.v1', settings: 'walk.settings.v1', words: 'walk.words.v1', notes: 'walk.notes.v1' };
   const store = {
     get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
     set(k, v) {
@@ -103,6 +103,8 @@
   const saveProgress = () => store.set(K.progress, progress);
   let words = store.get(K.words, []); if (!Array.isArray(words)) words = [];
   const saveWords = () => store.set(K.words, words);
+  let notes = store.get(K.notes, []); if (!Array.isArray(notes)) notes = [];
+  const saveNotes = () => store.set(K.notes, notes);
   let builtin = [], builtinError = '';
   let imported = (store.get(K.routes, []) || []).map((r) => { try { return RF.validateRoute(r, { keepId: true }); } catch { return null; } }).filter(Boolean);
   const saveImported = () => store.set(K.routes, imported);
@@ -154,40 +156,44 @@
       view.append(h('div', { class: 'wrap-page' }, h('h2', { text: '找不到這條路線' }), h('p', { text: '可能已經被刪除了。' }), h('a', { class: 'btn primary', href: '#home' }, '回到路線列表')));
       return;
     }
-    ({ words: viewWords, import: viewImport, setup: viewSetup }[hash] || viewHome)();
+    ({ words: viewWords, notes: viewNotes, import: viewImport, setup: viewSetup }[hash] || viewHome)();
   }
 
-  /* ---------- 路線背景照片（存在 IndexedDB；上傳時重新壓縮成 JPEG，會去掉拍攝位置等 EXIF 資訊） ---------- */
-  const covers = (() => {
-    let dbp = null; const urls = new Map();
-    const db = () => dbp || (dbp = new Promise((res, rej) => {
-      try {
-        const q = indexedDB.open('walk-db', 1);
-        q.onupgradeneeded = () => q.result.createObjectStore('covers');
-        q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
-      } catch (e) { rej(e); }
-    }));
-    const tx = async (mode, fn) => { const d = await db(); return new Promise((res, rej) => { const t = d.transaction('covers', mode); const r = fn(t.objectStore('covers')); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); };
-    async function encode(blob) {
-      const bmp = await createImageBitmap(blob);
-      const sc = Math.min(1, 1600 / bmp.width, 1200 / bmp.height);
-      const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
-      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
-      return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('壓縮失敗'))), 'image/jpeg', 0.85));
-    }
+  /* ---------- 圖片儲存（IndexedDB）：路線背景照片與見聞截圖。
+   * 存之前一律重新壓縮成 JPEG：統一格式、縮小檔案，也會去掉拍攝位置等 EXIF 資訊。 ---------- */
+  let dbp = null;
+  const openDb = () => dbp || (dbp = new Promise((res, rej) => {
+    try {
+      const q = indexedDB.open('walk-db', 2);
+      q.onupgradeneeded = () => { for (const n of ['covers', 'photos']) if (!q.result.objectStoreNames.contains(n)) q.result.createObjectStore(n); };
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    } catch (e) { rej(e); }
+  }));
+  async function encodeImage(blob, maxW = 1600, maxH = 1200) {
+    const bmp = await createImageBitmap(blob);
+    const sc = Math.min(1, maxW / bmp.width, maxH / bmp.height);
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); if (bmp.close) bmp.close();
+    return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('壓縮失敗'))), 'image/jpeg', 0.85));
+  }
+  function imageStore(name) {
+    const urls = new Map();
+    const tx = async (mode, fn) => { const d = await openDb(); return new Promise((res, rej) => { const t = d.transaction(name, mode); const r = fn(t.objectStore(name)); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); };
+    const forget = (id) => { if (urls.get(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); };
     return {
       async get(id) {
         if (urls.has(id)) return urls.get(id);
         try { const b = await tx('readonly', (s) => s.get(id)); const u = b instanceof Blob ? URL.createObjectURL(b) : null; urls.set(id, u); return u; } catch { return null; }
       },
       async set(id, file) {
-        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) throw new Error('只能用 JPG、PNG、WebP 或 GIF 圖片。iPhone 的 HEIC 照片請先在相簿「分享 › 儲存為 JPEG」或截圖後再選。');
-        if (file.size > 25e6) throw new Error('照片太大（超過 25 MB），請選小一點的照片。');
-        let blob; try { blob = await encode(file); } catch { throw new Error('讀不出這張圖片，請換一張試試。'); }
-        await tx('readwrite', (s) => s.put(blob, id));
-        if (urls.get(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id);
+        if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type)) throw new Error('只能用 JPG、PNG、WebP 或 GIF 圖片。iPhone 的 HEIC 照片請先存成 JPEG 或用截圖。');
+        if (file.size > 25e6) throw new Error('圖片太大（超過 25 MB），請換一張小一點的。');
+        let blob; try { blob = await encodeImage(file); } catch { throw new Error('讀不出這張圖片，請換一張試試。'); }
+        try { await tx('readwrite', (s) => s.put(blob, id)); }
+        catch { throw new Error('瀏覽器空間不足，存不下這張圖片。請到「設定」匯出備份，再刪掉一些見聞或照片。'); }
+        forget(id);
       },
-      async del(id) { try { await tx('readwrite', (s) => s.delete(id)); } catch { /* 忽略 */ } if (urls.get(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); },
+      async del(id) { try { await tx('readwrite', (s) => s.delete(id)); } catch { /* 忽略 */ } forget(id); },
       async all() { // 備份用：{ id: dataURL }
         const out = {};
         try {
@@ -196,37 +202,42 @@
             const b = await tx('readonly', (s) => s.get(k));
             if (b instanceof Blob) out[k] = await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
           }
-        } catch { /* 沒有照片 */ }
+        } catch { /* 沒有圖片 */ }
         return out;
       },
       async fromDataUrl(id, dataUrl) { // 還原備份：只接受 base64 圖片，並重新壓縮
         const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl || '');
         if (!m || m[2].length > 8e6) return false;
         const bin = atob(m[2]), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        try { await this.set(id, new File([u8], 'cover', { type: 'image/' + m[1] })); return true; } catch { return false; }
-      },
-      wipe() { try { indexedDB.deleteDatabase('walk-db'); } catch { /* 忽略 */ } }
+        try { await this.set(id, new File([u8], 'img', { type: 'image/' + m[1] })); return true; } catch { return false; }
+      }
     };
-  })();
+  }
+  const covers = imageStore('covers'), photos = imageStore('photos');
+  const wipeImages = () => { try { indexedDB.deleteDatabase('walk-db'); } catch { /* 忽略 */ } };
   // 把背景圖放進元素：先放插畫，有照片再換上
   function paintCover(el, r) {
     el.style.backgroundImage = 'url("' + Scenes.url(r.theme, r.id) + '")';
     covers.get(r.id).then((u) => { if (u && /^blob:/.test(u)) el.style.backgroundImage = 'url("' + u + '")'; });
   }
-  /* 共用的圖片選擇視窗：Ctrl+V／⌘V 貼上剪貼簿圖片、拖曳、或選擇檔案。之後其他上傳圖片的功能也用這個。 */
-  function imageDialog(title, onFile) {
+  /* 共用的圖片視窗：Ctrl+V／⌘V 貼上剪貼簿圖片、拖曳、或選擇檔案。所有上傳圖片的功能都用這個。
+   * opts.extra：額外放在視窗裡的欄位；opts.file：一開始就帶入的圖片；opts.allowEmpty()：沒有圖片也能按確定 */
+  function imageDialog(title, onFile, opts = {}) {
     const err = h('p', { class: 'err', role: 'alert' });
     const preview = h('img', { class: 'paste-preview', alt: '預覽', hidden: true });
     let chosen = null, purl = null;
-    const okBtn = h('button', { type: 'button', class: 'primary', disabled: true }, '使用這張');
+    const okText = opts.okText || '使用這張';
+    const okBtn = h('button', { type: 'button', class: 'primary', disabled: true }, okText);
+    const refresh = () => { okBtn.disabled = !(chosen || (opts.allowEmpty && opts.allowEmpty())); };
     const take = (file) => {
       err.textContent = '';
       if (!file || !/^image\//.test(file.type)) { err.textContent = '剪貼簿或檔案裡沒有圖片。請先複製一張圖片（例如截圖或在圖片上按右鍵「複製圖片」），再貼上。'; return; }
       chosen = file; if (purl) URL.revokeObjectURL(purl); purl = URL.createObjectURL(file);
-      preview.src = purl; preview.hidden = false; okBtn.disabled = false;
+      preview.src = purl; preview.hidden = false; zone.classList.add('has'); refresh();
     };
     const fromItems = (items) => { for (const it of items || []) if (it.kind === 'file' && /^image\//.test(it.type)) return it.getAsFile(); return null; };
-    const input = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', class: 'visually-hidden', id: 'img-pick-in', onchange: (e) => take(e.target.files[0]) });
+    const inId = 'img-pick-' + Math.random().toString(36).slice(2, 8);
+    const input = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', class: 'visually-hidden', id: inId, onchange: (e) => take(e.target.files[0]) });
     // 手機沒有 Ctrl+V：長按這個框選「貼上」也可以（只接收圖片，不會插入任何文字或 HTML）
     const zone = h('div', { class: 'drop paste-zone', contenteditable: 'true', role: 'textbox', 'aria-label': '在這裡貼上圖片', spellcheck: 'false' },
       h('b', { contenteditable: 'false', text: '按 Ctrl+V（Mac 是 ⌘V）貼上圖片' }),
@@ -235,22 +246,70 @@
     zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); take(e.dataTransfer.files[0]); });
     zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
     zone.addEventListener('dragleave', () => zone.classList.remove('over'));
-    const onPaste = (e) => { e.preventDefault(); take(fromItems(e.clipboardData && e.clipboardData.items)); };
+    // 剪貼簿有圖片就拿圖片；只有文字時，在文字欄位裡照常貼上，在其他地方則提示
+    const onPaste = (e) => {
+      const f = fromItems(e.clipboardData && e.clipboardData.items);
+      if (f) { e.preventDefault(); take(f); return; }
+      if (e.target.closest('textarea,input')) return;
+      e.preventDefault(); take(null);
+    };
     const d = h('dialog', { class: 'imgdlg' },
-      h('h3', { text: title }), zone, preview, err,
+      h('h3', { text: title }), zone, preview, opts.extra || null, err,
       h('div', { class: 'row end wrap' },
-        h('label', { class: 'btn ghost', for: 'img-pick-in' }, '選擇檔案'), input,
+        h('label', { class: 'btn ghost', for: inId }, '選擇檔案'), input,
         h('button', { type: 'button', class: 'ghost', onclick: () => d.close() }, '取消'), okBtn));
+    d.addEventListener('input', refresh);
     okBtn.addEventListener('click', async () => {
       okBtn.disabled = true; okBtn.textContent = '處理中…';
-      try { await onFile(chosen); d.close(); } catch (e) { err.textContent = e.message; okBtn.disabled = false; okBtn.textContent = '使用這張'; }
+      try { await onFile(chosen); d.close(); } catch (e) { err.textContent = e.message; okBtn.textContent = okText; refresh(); }
     });
     d.addEventListener('paste', onPaste);
     d.addEventListener('close', () => { if (purl) URL.revokeObjectURL(purl); d.remove(); });
-    document.body.append(d); d.showModal(); zone.focus();
+    document.body.append(d); d.showModal();
+    refresh();
+    if (opts.file) take(opts.file);
+    else if (opts.current) opts.current.then((u) => { if (u && !chosen) { preview.src = u; preview.hidden = false; } });
+    (opts.focus || zone).focus();
   }
   function pickCover(r) {
     imageDialog('換「' + r.name + '」的背景照片', async (file) => { await covers.set(r.id, file); toast('已換上新照片。'); render(); });
+  }
+
+  /* ---------- 途中見聞 ---------- */
+  const cleanMemo = (v) => String(v || '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 500);
+  const fmtTime = (t) => { const d = new Date(t); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+  const nearestOf = (route, p) => route.spots.reduce((b, x) => { const d = RF.dist(p, [x.lat, x.lng]); return d < b.d ? { x, d } : b; }, { x: null, d: Infinity });
+  const placeText = (n) => (n.spotName ? n.spotName + (n.spotDist < 300 ? ' 附近' : ' 一帶') : '路線上') + '・' + n.lat.toFixed(5) + ', ' + n.lng.toFixed(5);
+  // ctx: { route, pos:[lat,lng], pov }；note：要編輯的見聞；file：貼上的圖片
+  function noteDialog(ctx, file, note) {
+    const memo = h('textarea', { rows: 3, maxlength: 500, placeholder: '寫幾句話：看到什麼、想到什麼（選填）', 'aria-label': '見聞備註', class: 'memo' });
+    memo.value = note ? note.memo : '';
+    const where = note ? placeText(note) : (() => { const n = nearestOf(ctx.route, ctx.pos); return placeText({ spotName: n.x && n.x.name, spotDist: n.d, lat: ctx.pos[0], lng: ctx.pos[1] }); })();
+    const extra = h('div', { class: 'note-extra' }, h('label', {}, '備註', memo), h('small', { text: '位置：' + where + (note ? '' : '（自動記下，之後可以一鍵回到這裡）') }));
+    imageDialog(note ? '編輯見聞' : '記下途中見聞', async (img) => {
+      if (note) {
+        note.memo = cleanMemo(memo.value);
+        if (img) { await photos.set(note.id, img); note.hasPhoto = true; }
+        saveNotes(); toast('已更新見聞。');
+      } else {
+        const n = nearestOf(ctx.route, ctx.pos);
+        const rec = { id: RF.newId('n-'), routeId: ctx.route.id, routeName: ctx.route.name, lat: Math.round(ctx.pos[0] * 1e6) / 1e6, lng: Math.round(ctx.pos[1] * 1e6) / 1e6,
+          pov: ctx.pov ? { heading: Math.round(ctx.pov.heading) || 0, pitch: Math.round(ctx.pov.pitch) || 0 } : null,
+          spotId: n.x ? n.x.id : null, spotName: n.x ? n.x.name : '', spotDist: Math.round(n.d), memo: cleanMemo(memo.value), created: Date.now(), hasPhoto: false };
+        if (img) { await photos.set(rec.id, img); rec.hasPhoto = true; }
+        notes.unshift(rec);
+        if (!saveNotes()) { notes.shift(); await photos.del(rec.id); throw new Error('瀏覽器空間不足，存不下這則見聞。'); }
+        toast('記下了：' + (rec.spotName ? rec.spotName + ' 附近' : '這個地點'));
+      }
+      if (ctx && ctx.onSaved) ctx.onSaved();
+      if (location.hash === '#notes') render();
+    }, { extra, file, okText: note ? '儲存' : '記下來', allowEmpty: () => !!note || memo.value.trim() !== '', focus: file ? memo : null, current: note && note.hasPhoto ? photos.get(note.id) : null });
+  }
+  function goToNote(n) {
+    if (!findRoute(n.routeId)) return toast('這則見聞的路線已經被刪除，沒辦法回去了。');
+    const P = prog(n.routeId);
+    P.pos = [n.lat, n.lng]; if (n.pov) P.pov = n.pov; P.updated = Date.now(); saveProgress();
+    if (location.hash === '#walk-' + n.routeId) render(); else location.hash = '#walk-' + n.routeId;
   }
 
   /* ---------- 首頁 ---------- */
@@ -336,7 +395,16 @@
     let pos = Array.isArray(P.pos) ? P.pos : RF.pointAt(route.path, cum, P.s || 0);
     let s = RF.nearestOnPath(route.path, cum, pos).s;
     let mode = 'sketch', G = null, drawerOpen = false, musicOpen = false;
-    current = { route, get pos() { return pos; } };
+    current = { route, get pos() { return pos; }, get pov() { return G ? G.pano.getPov() : null; } };
+    const routeNotes = () => notes.filter((n) => n.routeId === route.id);
+    const newNote = (file) => noteDialog({ route, pos, pov: G ? G.pano.getPov() : null, onSaved: () => update() }, file || null);
+    // 在散步頁直接按 Ctrl+V 貼上截圖，就會開「記下途中見聞」
+    const onPagePaste = (e) => {
+      if (document.querySelector('dialog[open]') || e.target.closest('input,textarea,[contenteditable]')) return;
+      const it = Array.from((e.clipboardData && e.clipboardData.items) || []).find((x) => x.kind === 'file' && /^image\//.test(x.type));
+      if (it) { e.preventDefault(); newNote(it.getAsFile()); }
+    };
+    document.addEventListener('paste', onPagePaste);
 
     const color = RF.THEMES[route.theme].color;
     const mapPane = h('div', { class: 'pane', id: 'map-pane' });
@@ -356,6 +424,7 @@
         h('span', { class: 'grow' }),
         h('button', { type: 'button', class: 'ghost', onclick: () => toggleDrawer() }, '景點列表'),
         h('button', { type: 'button', class: 'ghost', onclick: () => toggleMusic() }, '音樂'),
+        h('button', { type: 'button', class: 'ghost', onclick: () => newNote(), title: '也可以在這頁直接按 Ctrl+V 貼上截圖' }, '見聞'),
         h('button', { type: 'button', class: 'primary', onclick: () => openWordPanel() }, '記單字')),
       h('div', { class: 'split' }, mapPane, divider, panoPane),
       h('div', {}, music, h('div', { class: 'walkfoot' }, backBtn, fwdBtn, nextBox, arriveBtn)));
@@ -401,7 +470,7 @@
       }
       backBtn.hidden = fwdBtn.hidden = mode !== 'sketch';
       if (mode === 'sketch') { drawSketch(); drawPanoCard(); }
-      if (G) G.refreshMarkers();
+      if (G) { G.refreshMarkers(); G.refreshNotes(); }
       if (drawerOpen) drawDrawer();
     }
     function step(m) { s = Math.max(0, Math.min(total, s + m)); setPos(RF.pointAt(route.path, cum, s), { keepS: true }); }
@@ -412,6 +481,11 @@
       speak(t.reading || t.nameJa || t.name);
       toast('抵達「' + t.name + '」！' + (P.visited.length === route.spots.length ? '這條路線全部走完了。' : ''));
       update();
+    }
+    function jumpToNote(n) {
+      if (G) return G.jumpNote(n);
+      s = RF.nearestOnPath(route.path, cum, [n.lat, n.lng]).s; setPos([n.lat, n.lng], { keepS: true });
+      toast('回到見聞的位置' + (n.memo ? '：' + n.memo.slice(0, 30) : '') + '。');
     }
     function jumpTo(spot) {
       if (G) return G.jump(spot);
@@ -478,6 +552,9 @@
             svg('text', { x: cx + 12 * k, y: cy + 4 * k, 'font-size': 12 * k }, (i + 1) + ' ' + x.name),
             svg('title', {}, x.name));
         }),
+        routeNotes().map((n) => svg('g', { 'data-note': n.id, style: 'cursor:pointer' },
+          svg('rect', { x: X(n.lng) - 6 * k, y: Y(n.lat) - 6 * k, width: 12 * k, height: 12 * k, rx: 2 * k, fill: '#e8b84a', stroke: 'var(--ink)', 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke', transform: `rotate(45 ${X(n.lng)} ${Y(n.lat)})` }),
+          svg('title', {}, '見聞：' + (n.memo || n.spotName || fmtTime(n.created))))),
         svg('circle', { cx: X(pos[1]), cy: Y(pos[0]), r: 9 * k, fill: 'var(--ink)', stroke: 'var(--paper)', 'stroke-width': 3, 'vector-effect': 'non-scaling-stroke' }));
     }
     const zoom = (f, cx, cy) => { cx ??= vb.x + vb.w / 2; cy ??= vb.y + vb.h / 2; vb = { x: cx - (cx - vb.x) * f, y: cy - (cy - vb.y) * f, w: vb.w * f, h: vb.h * f }; drawSketch(); };
@@ -491,7 +568,10 @@
     });
     sk.addEventListener('pointerup', (e) => {
       if (!drag) return; const moved = drag.moved; drag = null; if (moved) return;
-      const g = document.elementsFromPoint(e.clientX, e.clientY).map((el) => el.closest && el.closest('[data-spot]')).find(Boolean);
+      const hits = document.elementsFromPoint(e.clientX, e.clientY);
+      const gn = hits.map((el) => el.closest && el.closest('[data-note]')).find(Boolean);
+      if (gn) { const n = notes.find((x) => x.id === gn.getAttribute('data-note')); if (n) return jumpToNote(n); }
+      const g = hits.map((el) => el.closest && el.closest('[data-spot]')).find(Boolean);
       if (g) { const spot = route.spots.find((x) => x.id === g.getAttribute('data-spot')); if (spot) return jumpTo(spot); }
       const u = toUser(e), lat = Math.max(...lats) - u.y / S, lng = Math.min(...lngs) + u.x / (kx * S);
       const near = RF.nearestOnPath(route.path, cum, [lat, lng]); s = near.s;
@@ -554,8 +634,23 @@
         m.addListener('click', () => jumpTo(x)); return m;
       });
       const bearing = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r), x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return (Math.atan2(y, x) / r + 360) % 360; };
+      let noteMarkers = [];
       G = {
         pano,
+        refreshNotes() {
+          noteMarkers.forEach((m) => m.setMap(null));
+          noteMarkers = routeNotes().map((n) => {
+            const m = new gm.Marker({ map, position: ll([n.lat, n.lng]), title: '見聞：' + (n.memo || n.spotName || ''), zIndex: 500,
+              icon: { path: 'M 0 -7 L 7 0 L 0 7 L -7 0 Z', scale: 1.3, fillColor: '#e8b84a', fillOpacity: 1, strokeColor: '#1f1c18', strokeWeight: 1.5 } });
+            m.addListener('click', () => jumpToNote(n)); return m;
+          });
+        },
+        async jumpNote(n) {
+          try {
+            const { data } = await sv.getPanorama({ location: ll([n.lat, n.lng]), radius: 50, preference: gm.StreetViewPreference.NEAREST, source: gm.StreetViewSource.OUTDOOR });
+            pano.setPano(data.location.pano); if (n.pov) pano.setPov(n.pov);
+          } catch { map.panTo(ll([n.lat, n.lng])); toast('這個見聞附近找不到街景，先把地圖移過去。'); }
+        },
         refreshMarkers() { const t = targetSpot(); markers.forEach((m, i) => { const x = route.spots[i], done = P.visited.includes(x.id); m.setIcon({ path: gm.SymbolPath.CIRCLE, scale: t && t.id === x.id ? 13 : 11, fillColor: done ? color : '#7a7268', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }); }); },
         async jump(spot) {
           try {
@@ -576,7 +671,7 @@
     }
 
     if (settings.mapsKey) startGoogle(); else startSketch();
-    cleanup = () => { document.removeEventListener('keydown', onKey); roSketch.disconnect(); clearTimeout(saveT); saveProgress(); current = null; };
+    cleanup = () => { document.removeEventListener('keydown', onKey); document.removeEventListener('paste', onPagePaste); roSketch.disconnect(); clearTimeout(saveT); saveProgress(); current = null; };
   }
 
   /* Google Maps 載入：金鑰來自設定頁，網址用 encodeURIComponent 組合 */
@@ -712,6 +807,49 @@
           h('p', { class: 'soft', text: '共 ' + words.length + ' 個字。複習間隔大約是 1、3、7、14、30 天：記得就拉長，忘了就從頭開始。' }),
           listBox))));
     drawReview(); drawList();
+  }
+
+  /* ---------- 見聞頁 ---------- */
+  function viewNotes() {
+    let filter = settings.notesFilter && (settings.notesFilter === 'all' || findRoute(settings.notesFilter)) ? settings.notesFilter : 'all';
+    const grid = h('div', { class: 'notes-grid' });
+    const routesWith = allRoutes().filter((r) => notes.some((n) => n.routeId === r.id));
+    const sel = h('select', { 'aria-label': '選擇路線', onchange: (e) => { filter = e.target.value; settings.notesFilter = filter; saveSettings(); draw(); } },
+      h('option', { value: 'all', text: '全部路線' }), routesWith.map((r) => h('option', { value: r.id, text: r.name })));
+    sel.value = filter;
+    function bigView(n) {
+      const img = h('img', { class: 'note-big', alt: n.memo || '見聞截圖' });
+      photos.get(n.id).then((u) => { if (u) img.src = u; });
+      const d = h('dialog', { class: 'imgdlg wide' }, img, n.memo ? h('p', { text: n.memo }) : null, h('small', { text: fmtTime(n.created) + '・' + placeText(n) }),
+        h('div', { class: 'row end' }, h('button', { type: 'button', class: 'ghost', onclick: () => d.close() }, '關閉'), h('button', { type: 'button', class: 'primary', onclick: () => { d.close(); goToNote(n); } }, '回到這裡')));
+      d.addEventListener('close', () => d.remove()); document.body.append(d); d.showModal();
+    }
+    function draw() {
+      const list = notes.filter((n) => filter === 'all' || n.routeId === filter);
+      if (!list.length) { put(grid, h('p', { class: 'soft', text: notes.length ? '這條路線還沒有見聞。' : '還沒有見聞。散步時看到有趣的東西，用街景截圖後在散步頁按 Ctrl+V 貼上，或按「見聞」，就會記在這裡，連同當下的位置。' })); return; }
+      put(grid, list.map((n) => {
+        const r = findRoute(n.routeId);
+        const pic = h('button', { type: 'button', class: 'note-pic' + (n.hasPhoto ? '' : ' empty'), 'aria-label': '放大看', onclick: () => n.hasPhoto && bigView(n) }, n.hasPhoto ? null : h('span', { text: '沒有圖片' }));
+        if (n.hasPhoto) photos.get(n.id).then((u) => { if (u) pic.style.backgroundImage = 'url("' + u + '")'; });
+        return h('article', { class: 'note-card' + (r ? ' t-' + r.theme : '') }, pic,
+          h('div', { class: 'body' },
+            n.memo ? h('p', { class: 'memo', text: n.memo }) : null,
+            h('small', { text: fmtTime(n.created) + '・' + (r ? r.name : n.routeName + '（已刪除）') }),
+            h('small', { class: 'soft', text: placeText(n) }),
+            h('div', { class: 'acts' },
+              h('button', { type: 'button', class: 'accent', disabled: !r, onclick: () => goToNote(n) }, '回到這裡'),
+              h('button', { type: 'button', class: 'ghost', onclick: () => noteDialog(null, null, n) }, '編輯'),
+              h('button', { type: 'button', class: 'danger', onclick: async () => {
+                if (await ask('要刪除這則見聞嗎？圖片也會一起刪除。', '刪除', true)) { notes = notes.filter((x) => x !== n); saveNotes(); await photos.del(n.id); draw(); }
+              } }, '刪除'))));
+      }));
+    }
+    view.append(h('div', { class: 'wrap-page' },
+      h('div', { class: 'row wrap', style: 'justify-content:space-between;align-items:end' },
+        h('div', {}, h('h1', { text: '途中見聞' }), h('p', { class: 'soft', text: '共 ' + notes.length + ' 則。按「回到這裡」會打開那條路線，站回當時的位置和視角。' })),
+        routesWith.length > 1 ? sel : null),
+      grid));
+    draw();
   }
 
   /* ---------- 匯入 ---------- */
@@ -880,7 +1018,7 @@
             h('label', { class: 'btn ghost', for: 'backup-in' }, '匯入備份'),
             h('input', { type: 'file', id: 'backup-in', accept: '.json,application/json', class: 'visually-hidden', onchange: async (e) => {
               backupErr.textContent = '';
-              try { const n = await importBackup(await readFile(e.target.files[0], 60e6)); toast('已匯入：' + n.routes + ' 條路線、' + n.words + ' 個單字。'); render(); }
+              try { const n = await importBackup(await readFile(e.target.files[0], 60e6)); toast('已匯入：' + n.routes + ' 條路線、' + n.words + ' 個單字、' + n.notes + ' 則見聞。'); render(); }
               catch (err) { backupErr.textContent = err.message; }
               e.target.value = '';
             } })),
@@ -889,7 +1027,7 @@
           h('hr', { style: 'border:0;border-top:1px solid var(--line);width:100%' }),
           h('button', { type: 'button', class: 'danger', onclick: async () => {
             if (await ask('要清除這個瀏覽器裡的所有資料嗎？匯入的路線、進度、單字、金鑰和設定都會刪除，無法復原。建議先匯出備份。', '全部清除', true)) {
-              Object.values(K).forEach((k) => { try { localStorage.removeItem(k); } catch { /* 忽略 */ } }); covers.wipe();
+              Object.values(K).forEach((k) => { try { localStorage.removeItem(k); } catch { /* 忽略 */ } }); wipeImages();
               location.hash = '#home'; location.reload();
             }
           } }, '清除所有資料')))));
@@ -897,7 +1035,7 @@
 
   async function exportBackup() {
     const { mapsKey, ...safeSettings } = settings; // 備份不含金鑰
-    const data = { format: 'jp-walk-backup', version: 1, exportedAt: new Date().toISOString(), routes: imported, progress, words, settings: safeSettings, covers: await covers.all() };
+    const data = { format: 'jp-walk-backup', version: 1, exportedAt: new Date().toISOString(), routes: imported, progress, words, settings: safeSettings, covers: await covers.all(), notes, photos: await photos.all() };
     settings.lastBackup = Date.now(); saveSettings();
     const d = new Date(), stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
     exportDialog('匯出備份', 'walk-backup-' + stamp + '.json', JSON.stringify(data));
@@ -936,9 +1074,21 @@
       if (p && typeof p.id === 'string' && /^[A-Za-z0-9]{22}$/.test(p.id) && !settings.playlists.some((x) => x.id === p.id)) settings.playlists.push({ id: p.id, name: RF.cleanText(p.name, 40) || '播放清單' });
     }
     saveImported(); saveProgress(); saveWords(); saveSettings();
+    let nN = 0;
+    for (const n of (Array.isArray(data.notes) ? data.notes : []).slice(0, 5000)) {
+      if (!n || typeof n !== 'object' || typeof n.id !== 'string' || !/^n-[\w]{1,40}$/.test(n.id)) continue;
+      const lat = Number(n.lat), lng = Number(n.lng); if (!(Math.abs(lat) <= 90 && Math.abs(lng) <= 180)) continue;
+      const pov = n.pov && Number.isFinite(n.pov.heading) ? { heading: n.pov.heading % 360, pitch: Math.max(-90, Math.min(90, Number(n.pov.pitch) || 0)) } : null;
+      const clean = { id: n.id, routeId: okId(n.routeId) ? n.routeId : '', routeName: RF.cleanText(n.routeName, 60), lat, lng, pov,
+        spotId: okId(n.spotId) ? n.spotId : null, spotName: RF.cleanText(n.spotName, 60), spotDist: Number.isFinite(n.spotDist) ? n.spotDist : 0,
+        memo: cleanMemo(n.memo), created: Number.isFinite(n.created) ? n.created : Date.now(), hasPhoto: false };
+      if (data.photos && typeof data.photos[n.id] === 'string') clean.hasPhoto = await photos.fromDataUrl(n.id, data.photos[n.id]);
+      notes = notes.filter((x) => x.id !== n.id); notes.push(clean); nN++;
+    }
+    notes.sort((a, b) => b.created - a.created); saveNotes();
     const known = new Set(allRoutes().map((r) => r.id));
     if (data.covers && typeof data.covers === 'object') for (const [id, u] of Object.entries(data.covers).slice(0, 200)) if (okId(id) && known.has(id)) await covers.fromDataUrl(id, u);
-    return { routes: nR, words: nW };
+    return { routes: nR, words: nW, notes: nN };
   }
 
   /* ---------- 啟動 ---------- */
